@@ -1,0 +1,51 @@
+# MCP 服务的编排片段，叠加在 supabase-keycloak 的 compose 之上：
+#
+#   docker compose -f docker-compose.yml \
+#                  -f docker-compose.supabase-thirdparty.yml \
+#                  -f docker-compose.keycloak.yml \
+#                  -f docker-compose.mcp.yml up -d mcp
+#
+# 或者直接：./scripts/start.sh --with-mcp
+#
+# 两条必须注意的事实：
+#   1. 网关服务名是 api-gw（容器名 supabase-envoy）。compose 里给 network 起了
+#      `envoy` 和 `kong` 两个 alias，所以 http://kong:8000 也能解析，
+#      但规范写法是 api-gw。
+#   2. 网络是 external 的，名字 = compose 项目名 + _default。
+#      本仓库项目名为 supabase，所以是 supabase_default。
+#      换目录/换项目名要跟着改（docker network ls | grep supabase）。
+services:
+  mcp:
+    build:
+      context: ./mcp-server
+    container_name: supabase-mcp
+    environment:
+      Supabase__Url: http://api-gw:8000
+      Supabase__AnonKey: ${ANON_KEY}
+      Supabase__ServiceRoleKey: ${SERVICE_ROLE_KEY}
+      # 注意：容器内 issuer 必须与 Keycloak token 里的 iss 逐字一致。
+      # 如果 Keycloak 的 KC_HOSTNAME 是 localhost:8081（浏览器地址），
+      # 容器里也要用这个地址（走宿主网关），否则验签通过但 iss 不匹配会 401。
+      Keycloak__Issuer: ${KEYCLOAK_ISSUER:-http://localhost:8081/realms/supabase}
+      # 容器内访问 Keycloak 的地址（拉 JWKS/元数据用）；若与 Issuer 相同可留空
+      Keycloak__MetadataAddress: ${KEYCLOAK_METADATA_ADDRESS:-http://keycloak:8080/realms/supabase}
+      Keycloak__RequireHttpsMetadata: "false"
+      # ── 自动取 token（解 accessTokenLifespan=300s 的问题）─────────────
+      # 开启后 MCP 客户端配置里不用放 Bearer，服务端自己用 Password Grant
+      # 取 token 并缓存续期。前提：/mcp 变为匿名可达，所以只绑回环地址。
+      # 生产必须覆盖 KEYCLOAK_AUTO_* 这几项并关掉 AutoToken。
+      Keycloak__AutoToken: ${KEYCLOAK_AUTO_TOKEN:-true}
+      Keycloak__ClientId: ${KEYCLOAK_AUTO_CLIENT_ID:-supabase-verify}
+      Keycloak__ClientSecret: ${KEYCLOAK_AUTO_CLIENT_SECRET:-}
+      Keycloak__Username: ${KEYCLOAK_AUTO_USERNAME:-demo}
+      Keycloak__Password: ${KEYCLOAK_AUTO_PASSWORD:-demo-password-change-me}
+      Keycloak__RefreshSkewSeconds: "60"
+    ports:
+      # 只绑回环地址：AutoToken 开启时 /mcp 是匿名可达的，不能暴露到局域网
+      - "127.0.0.1:5001:8080"
+    networks:
+      - supabase_default
+
+networks:
+  supabase_default:
+    external: true

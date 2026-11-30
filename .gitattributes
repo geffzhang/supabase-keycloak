@@ -1,2 +1,10 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# 脚本与 SQL 必须保持 LF：
+#   - bash 遇到 CRLF 会报 '\r: command not found'，.sh 一旦被写成 CRLF 就直接跑不起来
+#   - psql / node 对 CRLF 的容错也不一致，避免到处踩
+#   Windows 上 core.autocrlf=true 会把工作区写成 CRLF，这里显式压回 LF
+*.sh   text eol=lf
+*.mjs  text eol=lf
+*.sql  text eol=lf

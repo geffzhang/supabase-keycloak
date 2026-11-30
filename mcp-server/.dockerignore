@@ -1,0 +1,7 @@
+# 构建产物不进镜像：否则 COPY . . 会把本地 bin/obj 带进去，
+# 既撑大镜像，又可能和容器内 SDK 版本不一致。
+bin/
+obj/
+*.user
+.vs/
+.vscode/

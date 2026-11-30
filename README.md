@@ -30,6 +30,9 @@ Token 由 Keycloak 签发、Supabase 只验不签，`auth.users` 保持空表，
 # 2) 起 Keycloak + Supabase（自动处理顺序依赖、合并 JWKS、等健康）
 ./scripts/start.sh
 
+# 2') 顺带起 MCP 服务（可选，会多构建一个 .NET 镜像）
+./scripts/start.sh --with-mcp
+
 # 3) 端到端验证
 KC_TEST_USER=demo KC_TEST_PASS=demo-password-change-me \
 KEYCLOAK_CLIENT_ID=supabase-verify \
@@ -52,6 +55,9 @@ KEYCLOAK_HOST=localhost:8081 KC_SCHEME=http \
 **服务地址**：Supabase API `http://localhost:8000`（Studio 同址，Basic Auth 密码见
 `.env` 的 `DASHBOARD_PASSWORD`）、Keycloak `http://localhost:8081`（管理员见 `.env`）。
 
+加了 `--with-mcp` 还会起 MCP 服务：`http://localhost:5001/mcp`（Streamable HTTP）。
+本机直跑（不走容器）：`./mcp-server/run-mcp.sh` 或 `.\mcp-server\run-mcp.ps1`。
+
 realm 会自动导入，含 seed 用户 `demo`（口令 `demo-password-change-me`）与
 `supabase-verify` client（**仅供本地验证脚本，生产请删**）。
 
@@ -73,8 +79,13 @@ realm 会自动导入，含 seed 用户 `demo`（口令 `demo-password-change-me
 | `scripts/verify.sh` | 端到端验证（`b`），含 sub 形态与 anon 存活判据 |
 | `scripts/wait-keycloak.sh` | 探 `/health/ready`（镜像里没有 curl，从宿主机探）|
 | `sql/roles-and-rls.sql` | 角色表、`is_admin()`、RLS 写法与两个坑 |
+| `sql/finance/` | 财务分录系统：表结构、8 个分析视图、`post_voucher` 唯一写入口、Excel 导入 |
+| `scripts/import-excel.mjs` | Excel → 暂存 → 校验 → 落地（解析用 SheetJS，判定在库里）|
+| `AGENTS.md` | Agent 记账与分析规约：铁律、查询模板、排错速查表 |
+| `mcp-server/` | 自研 MCP 服务（C# / .NET 8）：PostgREST + Storage 的 12 个工具，AutoToken 模式 |
+| `docker-compose.mcp.yml` | MCP 服务的编排片段（`./scripts/start.sh --with-mcp` 会自动带上）|
 
-## 四条一旦搞错就很难查的坑
+## 五条一旦搞错就很难查的坑
 
 ### 1. JWKS 必须"合并"，不能只放 Keycloak 公钥
 
@@ -145,6 +156,30 @@ Keycloak 17 之后路径前缀去掉了。`https://kc/auth/realms/x` 会 404，
 
 `verify.sh` 第 1 步会拒掉带 `/auth` 的 issuer。
 
+### 5. 网关是 Envoy，它按 `apikey` 头判权限
+
+本基线的网关不是 Kong，而是 **Envoy**（compose 服务名 `api-gw`，容器名 `supabase-envoy`，
+镜像 `envoyproxy/envoy:v1.39.6`）。它在 `volumes/api/envoy/lds.template.yaml` 里配了两条路由：
+
+| 路由 | 匹配 | 权限要求 |
+|---|---|---|
+| `rest-v1-openapi-protected` | `path: /rest/v1/`（**精确**，PostgREST 的 OpenAPI 根）| RBAC `ALLOW`，唯一策略 `admin`：`apikey` 头必须**精确等于** `SERVICE_ROLE_KEY`（或 `SERVICE_ROLE_KEY_ASYMMETRIC`）|
+| `rest-v1-protected` | `prefix: /rest/v1/`（表 / 视图 / RPC 全部）| 无此限制 |
+
+不满足就是 Envoy RBAC 过滤器的 **`403 RBAC: access denied`**。
+
+> ⚠️ `volumes/api/kong.yml` 是**基线遗留文件，没有任何服务挂载它**（`api-gw` 只挂
+> `volumes/api/envoy/*`）。别照着 kong.yml 理解这个栈。
+
+由此推论出两条实操规则：
+
+- **凡是要走 OpenAPI 根的请求（如 MCP 的 `list_tables`），`apikey` 头必须是
+  service_role key。** 只把 `Authorization` 换成 service_role 没用 —— Envoy 看的是
+  `apikey`。
+- **用户身份则是 `apikey` 用 anon key + `Authorization` 用 Keycloak token**：
+  Envoy 的 Lua 过滤器把 `apikey` 翻译成对应 JWT 下发给 PostgREST，而客户端自己带的
+  Bearer token 才是 PostgREST 实际验签的对象，RLS 按它生效。
+
 ## 客户端怎么接
 
 方案 B 下**不要**用 `supabase.auth.*` 登录，登录完全交给 Keycloak：
@@ -188,6 +223,146 @@ Keycloak 的 `app_admin` **不会**变成 Postgres 角色。进库的 role 永�
 另外**不要用 `auth.uid()`**：sub 不是合法 UUID 时它抛异常而不是返回 null。
 统一用 `(select auth.jwt() ->> 'sub')`，外层 `select` 是为了走 InitPlan 缓存
 （否则每个 policy 对每行都要重新解析一次 json）。
+
+## 业务逻辑放哪：Postgres 函数 vs Edge Function
+
+Supabase 上有两条路都能"跑服务端代码"，但性质完全不同。选错了要么丢掉事务与
+约束，要么丢掉 Node 生态。
+
+### 一句话区分
+
+| | Postgres 函数 | Edge Function |
+|---|---|---|
+| 跑在哪 | Postgres 进程内（`supabase-db` 容器）| Deno 运行时（`supabase-edge-functions` 容器）|
+| 写什么 | SQL / PL/pgSQL | TypeScript (Deno) |
+| 暴露方式 | PostgREST RPC：`POST /rest/v1/rpc/<fn>` | HTTP 触发：`POST /functions/v1/<name>` |
+| 谁能调 | 任何能拿到 JWT 的客户端（RLS 生效）| 任何人（要自己校验 JWT）|
+| 事务 | ✅ 与表写入同一事务 | ❌ 独立进程自己开连接，**不共享事务** |
+| 触发器 / 约束 | ✅ 数据库强制，绕不过去 | ❌ 应用层自觉检查，能被绕过 |
+| 延迟约束 | ✅ `deferrable initially deferred` | ❌ 不适用 |
+| 性能 | 无容器间往返，实测 10–60ms | 多一次容器间 HTTP |
+
+### 怎么确认某个东西是哪一种
+
+```sql
+select p.proname, l.lanname as lang, p.prokind as kind,
+       p.prosecdef as secdef, p.provolatile as volat,
+       pg_get_function_result(p.oid) as result
+from pg_proc p
+join pg_namespace n on n.oid = p.pronamespace
+join pg_language  l on l.oid = p.prolang
+where p.proname = 'post_voucher';
+```
+
+```
+ proname      | lang     | kind | secdef | volat | result
+--------------+----------+------+--------+-------+---------
+ post_voucher | plpgsql  | f    | t      | v     | jsonb
+```
+
+- `lang` 是 `plpgsql` / `sql` → **Postgres 函数**
+- `prokind='f'` → 普通函数（`p` 是 procedure，`a` 是聚合）
+- `prosecdef=true` → `SECURITY DEFINER`（以 owner 身份执行，可越过表级权限）
+- `provolatile='v'` → 可写库（`'s'` stable，`'i'` immutable）
+
+再打两个端点对照，一眼看出走的是哪条路：
+
+```
+POST /rest/v1/rpc/post_voucher   -> 200   ← PostgREST RPC
+POST /functions/v1/post_voucher   -> 404   ← 没有这个 Edge Function
+```
+
+Edge Functions 的源码在 `supabase/functions/`；本仓库那个容器里只有官方示例
+（`hello`、`main`），没有任何业务代码。
+
+### 本栈的实际分工
+
+财务分录系统（`sql/finance/`）里 **全部是 Postgres 函数，一个 Edge Function 都没有**：
+
+| 函数 | 语言 | 干什么 |
+|---|---|---|
+| `post_voucher` | plpgsql | 记账的**唯一写入口**：校验 → 写凭证/分录行/辅助核算/审计 |
+| `import_batch` | plpgsql | Excel 导入的校验与落地 |
+| `get_trial_balance` | sql | 累计试算平衡 |
+| `get_account_ledger` | sql | 某科目总账（含逐笔余额）|
+| `current_tenant_id` | sql | 当前身份所属账套 |
+| `create_account` | plpgsql | 科目维护（仅管理员）|
+| `close_period` / `reopen_period` | plpgsql | 结账 / 反结账，期间锁定 |
+| `finance_is_admin` | sql | 账套内管理员判定 |
+
+### 为什么记账必须放 Postgres 函数
+
+这不是风格偏好，是有硬约束的。
+
+**1. 借贷平衡要靠数据库约束，不能靠应用层自觉。**
+
+`post_voucher` 用 `deferrable initially deferred` 的约束触发器做借贷平衡：
+批量插入时先插完，事务提交那一刻统一判定平不平。
+`deferrable` 这个语义**只存在于数据库事务里**。Edge Function 没有共享事务，
+做不了"提交时校验"，只能改成应用层检查 —— 而应用层检查是可以被绕过的。
+
+**2. 权限硬化靠的是 `SECURITY DEFINER`。**
+
+表级 INSERT 权限可以从 `authenticated` 撤销，而 `SECURITY DEFINER` 函数以 owner
+身份执行，照样能写：
+
+```
+MCP insert_rows 直写 vouchers  ->  403 permission denied for table vouchers
+MCP call_rpc → post_voucher     ->  ok: true，已记账：2026 年 1 号凭证
+```
+
+这样 Agent 只能"记一笔账"，改不了账套结构。如果改用 Edge Function，它必须持
+`service_role` key 才能写库 —— 那 Agent 侧就拿到了完整写权限，硬化直接漏掉。
+
+**3. 跨表原子性。** 凭证主表 + 分录行 + 辅助核算 + 审计日志四张表在同一个事务里，
+任何一步失败全部回滚，不会留下半张凭证。
+
+### 什么时候该上 Edge Function
+
+需要下面这些时才是它的主场：
+
+- **调外部 API**：银行对账、税务申报、发票查验、第三方汇率
+- **跑长任务**：大批量文件处理、报表生成、批量导出
+- **需要 Node/Deno 生态的库**：xlsx 解析、PDF 处理、加密签名
+- **需要自定义 HTTP 路由 / 中间件**：不是标准 CRUD 的 API 形态
+- **需要密钥托管**：用 `create_edge_function_secret` 把凭据放 Dashboard，不进代码
+
+本栈里唯一接近这个需求的是 **Excel 解析** —— 需要 SheetJS（`xlsx` 包），
+所以做成 Node 脚本 `scripts/import-excel.mjs`；但**校验规则和落地逻辑**放进了
+`import_batch()` 这个 Postgres 函数，保证判定只有一份实现、且受事务保护：
+
+```
+Excel 解析（Node 脚本，xlsx 库）          ← 需要 Node 生态 + 文件 IO
+        ↓ staging_voucher_rows 暂存（隔离区，脏数据无碍）
+校验 + 落地（Postgres 函数 import_batch）  ← 需要事务、约束、RLS
+        ↓ v_* 视图
+分析（MCP → PostgREST，只读视图）
+```
+
+### 选型速查
+
+| 需求 | 选 |
+|---|---|
+| 写业务表 | **Postgres 函数** |
+| 必须在事务里、跨表原子 | **Postgres 函数** |
+| 要被数据库约束/触发器保护 | **Postgres 函数** |
+| 要让 RLS 决定可见性 | **Postgres 函数** |
+| 调外部 API | Edge Function |
+| 解析 Excel / PDF | Edge Function 或外部脚本 |
+| 长任务、异步 | Edge Function |
+| 读报表 | PostgREST 视图（`select_rows`）|
+
+### 常见误区
+
+- **"Edge Function 才是 Supabase 的服务端，写业务当然用它"** —— 它和数据库不在
+  一个事务里，拿不到约束保护。凡是"写业务表"的事，先问一句"能不能做成
+  Postgres 函数"。
+- **"RPC 只能做简单查询"** —— `SECURITY DEFINER` + 事务 + 触发器，
+  PostgREST RPC 能做的事比想象中多。
+- **"用 service_role 更省事"** —— 那是给服务端管理任务用的，拿来当业务写入口
+  等于把整个库的写权限交给调用方。
+- **触发器里 `return null` 就完事了** —— BEFORE 触发器返回 `NULL` 会**静默取消**
+  本次 INSERT/UPDATE。必须 `return new`（DELETE 时 `return old`）。
 
 ## 登出与"立刻禁用"
 

@@ -3,6 +3,7 @@
 #
 #   ./scripts/start.sh              # 方案 B（默认）
 #   ./scripts/start.sh --plan-a     # 方案 A（GoTrue 换发 token）
+#   ./scripts/start.sh --with-mcp   # 额外起 MCP 服务（http://localhost:5001/mcp）
 #
 # 顺序是硬依赖，不能并行：
 #   1. Keycloak 必须健康，否则拿不到 JWKS
@@ -13,10 +14,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MODE="b"
+WITH_MCP="false"
 case "${1:-}" in
   --plan-a|plan-a|a) MODE="a" ;;
   --plan-b|plan-b|b|"") MODE="b" ;;
-  *) echo "未知参数: $1（可用 --plan-a / --plan-b）" >&2; exit 2 ;;
+  --with-mcp) MODE="b"; WITH_MCP="true" ;;
+  *) echo "未知参数: $1（可用 --plan-a / --plan-b / --with-mcp）" >&2; exit 2 ;;
 esac
 
 FILES=(-f docker-compose.yml)
@@ -28,6 +31,10 @@ else
   FILES+=(-f docker-compose.supabase-thirdparty.yml)
 fi
 FILES+=(-f docker-compose.keycloak.yml)
+if [ "$WITH_MCP" = "true" ]; then
+  # MCP 服务不是核心依赖，默认不起；要起就显式加 --with-mcp
+  FILES+=(-f docker-compose.mcp.yml)
+fi
 
 step() { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
 die()  { printf '\033[31m%s\033[0m\n' "$1" >&2; exit 1; }
@@ -144,6 +151,21 @@ for svc in rest storage realtime; do
   [ "$ok" = "1" ] || die " $svc 在 240 秒内未就绪"
 done
 
+if [ "$WITH_MCP" = "true" ]; then
+  step "7/7 等待 MCP 就绪"
+  printf '  %-10s' "mcp"
+  ok=0
+  for _ in $(seq 1 90); do
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsS --max-time 2 http://127.0.0.1:5001/health >/dev/null 2>&1 && { echo " healthy"; ok=1; break; }
+    else
+      timeout 1 bash -c '</dev/tcp/127.0.0.1/5001' 2>/dev/null && { echo " running"; ok=1; break; }
+    fi
+    printf '.'; sleep 2
+  done
+  [ "$ok" = "1" ] || die " mcp 在 180 秒内未就绪，查看: docker logs supabase-mcp --tail 80"
+fi
+
 step "完成"
 KC_URL="$(env_get KC_SCHEME)://${KC_HOST}"
 cat <<EOF
@@ -152,6 +174,13 @@ cat <<EOF
   Studio         http://localhost:8000  (Basic Auth，密码见 .env 的 DASHBOARD_PASSWORD)
   Keycloak       ${KC_URL}
   realm          $(env_get KEYCLOAK_REALM)
+EOF
+if [ "$WITH_MCP" = "true" ]; then
+  cat <<EOF
+  MCP            http://localhost:5001/mcp  (Streamable HTTP)
+EOF
+fi
+cat <<EOF
 
   端到端验证:
     ./scripts/verify.sh ${MODE}
