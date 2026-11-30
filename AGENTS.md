@@ -10,7 +10,7 @@ Agent 通过 **MCP（自研 C# supabase-mcp-server → PostgREST）** 完成「�
 
 | 组件 | 地址 | 说明 |
 | --- | --- | --- |
-| Supabase API (Kong) | `http://localhost:8000` | PostgREST 在 `/rest/v1/*`，Storage 在 `/storage/v1/*` |
+| Supabase API 网关 (Envoy) | `http://localhost:8000` | compose 服务名 `api-gw`，容器名 `supabase-envoy`。PostgREST 在 `/rest/v1/*`，Storage 在 `/storage/v1/*` |
 | Studio | `http://localhost:8000` | Basic Auth，密码见 `.env` 的 `DASHBOARD_PASSWORD` |
 | Keycloak | `http://localhost:8081` | realm `supabase`，**issuer 不带 `/auth`** |
 | MCP Server | `http://127.0.0.1:5001/mcp` | Streamable HTTP。已在 MCode 注册为 `supabase-finance`，服务端自动取 Keycloak token，客户端无需带凭据 |
@@ -233,7 +233,7 @@ docker exec supabase-db psql -U postgres -d postgres -v ON_ERROR_STOP=1 -f /tmp/
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| `403 RBAC: access denied` | Kong 按 **apikey 头**认 consumer。`/rest/v1/`（OpenAPI 根）仅 admin 组可达 | 管理类操作要 `apikey = service_role key`，只换 `Authorization` 没用 |
+| `403 RBAC: access denied` | 网关是 **Envoy**：`/rest/v1/`（OpenAPI 根，精确路径）要求 `apikey` 头**精确等于** `SERVICE_ROLE_KEY` | 管理类操作要 `apikey = service_role key`，只换 `Authorization` 没用 |
 | `permission denied for table vouchers` | 写权限硬化生效了，这是**预期行为** | 走 `call_rpc → post_voucher` |
 | `401` 且日志里反复出现取 token | Keycloak `accessTokenLifespan=300`，MCP 客户端静态 header 必然过期 | 开启 `Keycloak:AutoToken`（服务端自取并缓存） |
 | `null value in column "voucher_line_id"` | BEFORE 触发器 `return null` 会**静默取消** INSERT | BEFORE 触发器必须 `return new` |

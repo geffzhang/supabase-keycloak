@@ -52,11 +52,12 @@ public sealed class SupabaseGateway
     /// <summary>
     /// 解析实际用于调用 Supabase 的身份：返回 (Authorization token, apikey 头)。
     ///
-    /// ★ apikey 头必须和 token 身份一致 —— Kong 的 key-auth 是按 **apikey** 认 consumer 的，
-    ///   ACL 按 consumer 所在组放行：
-    ///     · apikey=anon key        → consumer=anon → 组 anon → 只能访问 /rest/v1/*（非 OpenAPI 根）
-    ///     · apikey=service_role key→ consumer=service_role → 组 admin → 可访问 OpenAPI 根
-    ///   所以走 service_role 时，apikey 也必须换成 service_role key，否则 Kong 按 anon 放行并拒绝。
+    /// ★ apikey 头必须和 token 身份一致 —— 网关是 Envoy，它按 **apikey 头**判权限：
+    ///   · OpenAPI 根 `/rest/v1/`（rest-v1-openapi-protected 路由，精确路径匹配）要求
+    ///     apikey 头**精确等于** SERVICE_ROLE_KEY，否则 403 RBAC: access denied；
+    ///   · `/rest/v1/*`（rest-v1-protected 路由，前缀匹配）无此限制。
+    ///   所以走 service_role 时，apikey 也必须换成 service_role key，
+    ///   否则 Envoy 按 anon 放行并拒绝。
     ///   （用户身份走 anon key 是安全的：合并后的 JWKS 里 RS256 与 HS256 两种密钥都在。）
     /// </summary>
     private async Task<(string Token, string ApiKey)> ResolveCredentialsAsync(
