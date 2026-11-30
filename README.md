@@ -82,7 +82,7 @@ realm 会自动导入，含 seed 用户 `demo`（口令 `demo-password-change-me
 | `sql/finance/` | 财务分录系统：表结构、8 个分析视图、`post_voucher` 唯一写入口、Excel 导入 |
 | `scripts/import-excel.mjs` | Excel → 暂存 → 校验 → 落地（解析用 SheetJS，判定在库里）|
 | `AGENTS.md` | Agent 记账与分析规约：铁律、查询模板、排错速查表 |
-| `mcp-server/` | 自研 MCP 服务（C# / .NET 10）：PostgREST + Storage 的 12 个工具，AutoToken 模式 |
+| `mcp-server/` | 自研 MCP 服务（C# / .NET 10）：PostgREST + Storage 的 9 个工具，AutoToken 模式 |
 | `docker-compose.mcp.yml` | MCP 服务的编排片段（`./scripts/start.sh --with-mcp` 会自动带上）|
 
 ## 五条一旦搞错就很难查的坑
@@ -307,8 +307,8 @@ Edge Functions 的源码在 `supabase/functions/`；本仓库那个容器里只�
 身份执行，照样能写：
 
 ```
-MCP insert_rows 直写 vouchers  ->  403 permission denied for table vouchers
-MCP call_rpc → post_voucher     ->  ok: true，已记账：2026 年 1 号凭证
+MCP 直写 vouchers 表              ->  工具不存在（写入面已收口到函数）
+MCP call_rpc → post_voucher       ->  ok: true，已记账：2026 年 1 号凭证
 ```
 
 这样 Agent 只能"记一笔账"，改不了账套结构。如果改用 Edge Function，它必须持

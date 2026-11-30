@@ -17,7 +17,7 @@ MCP Client ──Bearer(Keycloak JWT)──► /mcp (验签) ──apikey=ANON +
 
 本目录是 `supabase-keycloak` 仓库的一部分（栈、SQL 迁移、AGENTS.md 都在同一个版本控制单元里）。
 
-## 工具清单（12 个）
+## 工具清单（9 个）
 
 ### 数据库（PostgREST）
 
@@ -25,10 +25,11 @@ MCP Client ──Bearer(Keycloak JWT)──► /mcp (验签) ──apikey=ANON +
 | --- | --- |
 | `list_tables` | 列出公开 schema 下所有表/视图。**需要 service_role**（OpenAPI 根路由仅 admin 可达）|
 | `select_rows` | 查询行（支持 select/filter/order/limit/offset，filter 为 PostgREST 语法，如 `id=eq.1&name=like.*foo*`）|
-| `insert_rows` | 插入一行或多行，支持 upsert |
-| `update_rows` | 按 filter 更新（filter 必填，防全表更新）|
-| `delete_rows` | 按 filter 删除（filter 必填，防全表删除）|
-| `call_rpc` | 调用数据库函数，例如 `post_voucher()`、`get_trial_balance()` |
+| `call_rpc` | 调用数据库函数，例如 `post_voucher()`、`get_trial_balance()`。**这是唯一的写入口** |
+
+> **没有通用表写工具。** `insert_rows` / `update_rows` / `delete_rows` 已移除 ——
+> 写入面封闭在一组受校验的 Postgres 函数里，Agent 不能绕过业务规则直接改表。
+> 详见下方「写入面为什么是封闭的」。
 
 ### 对象存储（Storage）
 
@@ -58,15 +59,37 @@ MCP 工具  →  PostgREST (/rest/v1/*)  →  Postgres 函数 / 视图 / 触发�
 | `call_rpc` → `post_voucher` | `POST /rest/v1/rpc/post_voucher` | 记账的**唯一写入口**，PL/pgSQL 函数 |
 | `call_rpc` → `get_trial_balance` | `POST /rest/v1/rpc/get_trial_balance` | SQL 函数，返回 TABLE |
 | `select_rows` → `v_*` | `GET /rest/v1/<视图>` | 分析视图，`security_invoker` 所以 RLS 生效 |
-| `insert_rows` / `update_rows` / `delete_rows` | `GET/POST/PATCH/DELETE /rest/v1/<表>` | **对财务表会 403** —— 表级写权限已撤销 |
 
 **为什么记账是 Postgres 函数而不是 Edge Function**：借贷平衡靠
 `deferrable initially deferred` 约束触发器（只存在于数据库事务里），
 写权限硬化靠 `SECURITY DEFINER`（表级 INSERT 已从 `authenticated` 撤销，
 但函数以 owner 身份照写）。Edge Function 拿不到这两个保证。
 
-> 顺带一提：`insert_rows` 对财务表报 403 是**刻意设计**，不是 bug。
-> Agent 只能记一笔账，改不了账套结构。
+## 写入面为什么是封闭的
+
+工具清单里**没有** `insert_rows` / `update_rows` / `delete_rows`。写入只有一条路：
+
+```
+Agent ──call_rpc──► Postgres 函数（SECURITY DEFINER）──► 表
+                      post_voucher / import_batch / create_account
+                      close_period / reopen_period / sync_app_role
+```
+
+三道锁叠在一起：
+
+1. **工具层**：通用写工具不存在，模型在工具清单里根本看不到。
+2. **权限层**：业务表的 `INSERT/UPDATE/DELETE` 已从 `authenticated`、`anon` 撤销
+   （`sql/finance/003_finance_api.sql`），凭证号计数器与审计日志也已撤销
+   （`sql/finance/006_write_surface_lockdown.sql`）。
+3. **规则层**：函数内部校验借贷平衡、期间锁定、科目合法性，并写审计日志。
+
+为什么不在权限层收工就够了：`pg_default_acl` 显示 `public` schema **新表的默认权限
+已经是 `authenticated=arwdDxtm`（全权）**，以后任何迁移新建的表都会自动重新可写。
+逐表 revoke 是"每次迁移都得记得再做一遍"，移除工具才是一次性收口。
+
+> 保留的写通道只有一条，且不经过 MCP：`scripts/import-excel.mjs` 以 Keycloak 用户
+> token 写入 `staging_voucher_rows` / `import_batches` 暂存区，落地仍须走
+> `import_batch()` 校验。
 
 ## 配置
 

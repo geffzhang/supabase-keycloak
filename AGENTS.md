@@ -41,8 +41,10 @@ Agent 通过 **MCP（自研 C# supabase-mcp-server → PostgREST）** 完成「�
 ## 3. 铁律
 
 1. **记账只能走 `call_rpc → post_voucher`。**
-   `vouchers` / `voucher_lines` / `accounts` 等表的 `INSERT/UPDATE/DELETE` 权限已从
-   `authenticated` 撤销，MCP 的 `insert_rows` / `update_rows` / `delete_rows` 会直接 403。
+   MCP server 已移除 `insert_rows` / `update_rows` / `delete_rows` 三个通用表写工具
+   （工具清单里没有它们，调用会得到 "Unknown tool"），写入面封闭为一组受校验的
+   Postgres 函数。库层面 `vouchers` / `voucher_lines` / `accounts` 等表的
+   `INSERT/UPDATE/DELETE` 权限也已从 `authenticated`、`anon` 撤销，双保险。
    这是刻意的：**Agent 只能记一笔账，改不了账套结构**。
 2. **不做 DDL。** 不调用任何建表/改表语句。表结构变更走 `sql/finance/*.sql` 迁移文件，
    由人在 psql 里执行。

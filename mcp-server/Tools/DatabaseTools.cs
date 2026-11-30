@@ -9,6 +9,12 @@ namespace SupabaseMcpServer.Tools;
 /// Supabase 数据库(PostgREST)相关 MCP 工具。
 /// 过滤表达式使用 PostgREST 语法，例如 "id=eq.1&amp;name=like.*foo*"，
 /// 常用操作符：eq / neq / gt / gte / lt / lte / like / ilike / in / is。
+///
+/// ★ 本类只提供读（list_tables / select_rows）和函数调用（call_rpc）。
+///   通用表写工具（insert_rows / update_rows / delete_rows）已移除 ——
+///   写入面封闭为一组受校验的 Postgres 函数（post_voucher / import_batch /
+///   create_account / close_period / sync_app_role …），
+///   Agent 不能绕过业务规则直接改表。
 /// </summary>
 [McpServerToolType]
 public sealed class DatabaseTools
@@ -73,51 +79,8 @@ public sealed class DatabaseTools
         return await _gateway.SendAsync(HttpMethod.Get, $"rest/v1/{table}{query}", ct: ct);
     }
 
-    [McpServerTool(Name = "insert_rows"),
-     Description("向表中插入一行或多行，返回插入后的记录。")]
-    public async Task<string> InsertRows(
-        [Description("表名")] string table,
-        [Description("要插入的记录，单个对象或对象数组，例如 {\"title\":\"a\"} 或 [{\"title\":\"a\"},{\"title\":\"b\"}]")] JsonElement records,
-        [Description("是否按冲突主键做 upsert（merge-duplicates）")] bool upsert = false,
-        CancellationToken ct = default)
-    {
-        var prefer = upsert ? "return=representation,resolution=merge-duplicates" : "return=representation";
-        return await _gateway.SendAsync(
-            HttpMethod.Post, $"rest/v1/{table}", records.GetRawText(),
-            extraHeaders: new Dictionary<string, string> { ["Prefer"] = prefer }, ct: ct);
-    }
-
-    [McpServerTool(Name = "update_rows"),
-     Description("更新表中满足条件的行。filter 必填且不能为空，防止误做全表更新。")]
-    public async Task<string> UpdateRows(
-        [Description("表名")] string table,
-        [Description("PostgREST 过滤表达式（必填），例如 id=eq.1")] string filter,
-        [Description("要更新的字段，例如 {\"done\":true}")] JsonElement values,
-        CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(filter))
-            return "ERROR: filter 不能为空，防止全表更新。";
-        return await _gateway.SendAsync(
-            HttpMethod.Patch, $"rest/v1/{table}?{filter}", values.GetRawText(),
-            extraHeaders: new Dictionary<string, string> { ["Prefer"] = "return=representation" }, ct: ct);
-    }
-
-    [McpServerTool(Name = "delete_rows"),
-     Description("删除表中满足条件的行。filter 必填且不能为空，防止误做全表删除。")]
-    public async Task<string> DeleteRows(
-        [Description("表名")] string table,
-        [Description("PostgREST 过滤表达式（必填），例如 id=eq.1")] string filter,
-        CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(filter))
-            return "ERROR: filter 不能为空，防止全表删除。";
-        return await _gateway.SendAsync(
-            HttpMethod.Delete, $"rest/v1/{table}?{filter}",
-            extraHeaders: new Dictionary<string, string> { ["Prefer"] = "return=representation" }, ct: ct);
-    }
-
     [McpServerTool(Name = "call_rpc"),
-     Description("调用数据库函数（PostgREST RPC），例如 is_admin()。")]
+     Description("调用数据库函数（PostgREST RPC），例如 post_voucher()、get_trial_balance()。这是本服务唯一的写入口 —— 通用表写工具已移除。")]
     public async Task<string> CallRpc(
         [Description("函数名")] string function,
         [Description("函数参数对象，例如 {\"id\":1}；无参函数传空对象 {}")] JsonElement arguments,

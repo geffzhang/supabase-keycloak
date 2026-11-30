@@ -4,8 +4,9 @@
 -- 本文件是整套方案的安全核心，做三件事：
 --   1. 把「记账」收敛成唯一的写入口 public.post_voucher()
 --   2. 用触发器把「借贷平衡」「结账后锁定」变成数据库级不变量
---   3. 撤销表级写权限 —— MCP 的 insert_rows/update_rows/delete_rows
---      对财务表全部失效，Agent 想改表也改不了
+--   3. 撤销表级写权限 —— 即使有通用表写工具（历史上 MCP 的
+--      insert_rows/update_rows/delete_rows，现已从 MCP 移除），
+--      对财务表也全部失效，Agent 想改表也改不了
 -- =====================================================================
 
 -- ---------- 0. 当前账套 ----------
@@ -601,8 +602,9 @@ grant select on
   to authenticated;
 
 -- ★★★ 关键硬化 ★★★
--- 表级写权限全部撤销。MCP 的 insert_rows / update_rows / delete_rows
--- 对这些表会直接被 PostgREST 拒掉（401/403），唯一的写入口是 post_voucher()。
+-- 表级写权限全部撤销。MCP 已不提供通用表写工具，这里是第二道锁：
+-- 就算有别的客户端直接打 PostgREST，对这些表也会被拒（401/403），
+-- 唯一的写入口是 post_voucher()。
 revoke insert, update, delete on
   public.vouchers, public.voucher_lines, public.voucher_line_aux,
   public.accounts, public.aux_dimensions, public.accounting_periods,
