@@ -112,6 +112,10 @@ Keycloak 的 `accessTokenLifespan` 默认只有 **300 秒**。MCP 客户端配�
 
 ## 本地运行
 
+需要 **.NET 10 SDK**。仓库根的 `global.json` 已把 SDK 版本钉在 10.0.x
+（`rollForward: latestFeature`：用本机最新的 10.0.x，绝不会自动跳到 .NET 11），
+所以装了 .NET 10 就直接能跑，不用改任何配置。
+
 ```bash
 # 在仓库根目录（.env 在那里）
 ./mcp-server/run-mcp.sh          # Git Bash
@@ -211,6 +215,6 @@ Services/KeycloakTokenProvider.cs 自动取 token + 缓存续期（解 300 秒�
 Tools/DatabaseTools.cs         PostgREST 工具
 Tools/StorageTools.cs          Storage 工具
 run-mcp.ps1 / run-mcp.sh       本地启动（自动读 .env 的密钥）
-Dockerfile                     多阶段镜像（sdk:8.0 → aspnet:8.0）
+Dockerfile                     多阶段镜像（sdk:10.0 → aspnet:10.0）
 .dockerignore                  排除 bin/obj，不进镜像
 ```

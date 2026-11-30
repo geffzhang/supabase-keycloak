@@ -39,4 +39,7 @@ export Keycloak__Password="${KEYCLOAK_AUTO_PASSWORD:-demo-password-change-me}"
 export ASPNETCORE_URLS="${ASPNETCORE_URLS:-http://127.0.0.1:5001}"
 
 echo "MCP 端点: ${ASPNETCORE_URLS}/mcp  (AutoToken=${Keycloak__AutoToken})"
+# 切到 mcp-server 目录：global.json（仓库根）靠 CWD 向上查找才能命中，
+# 这样无论从哪儿调用都用同一套 .NET 10 SDK，不会被本机更高版本的 SDK 接管。
+cd "$HERE"
 exec dotnet run -c Release --project "$HERE/SupabaseMcpServer.csproj"
