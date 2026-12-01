@@ -218,6 +218,10 @@ Agent 通过 **MCP（自研 C# supabase-mcp-server → PostgREST）** 完成「�
 | `002_finance_views.sql` | 分析视图（替代 Excel 的「记账分析表」） |
 | `003_finance_api.sql` | `post_voucher` 等函数 + RLS + **写权限硬化** |
 | `004_seed_coa.sql` | 默认账套 + 企业会计准则科目表 + 常用辅助核算 |
+| `005_import_api.sql` | Excel 导入：`import_batches` 表 + `import_batch()` 校验落地 |
+| `006_write_surface_lockdown.sql` | 收口写面：撤销凭证号计数器与审计日志的写权限，给计数器补 RLS |
+
+设计理由见 [`DESIGN.md`](DESIGN.md)。
 
 执行方式（MCP 做不到，必须走 psql）：
 
@@ -236,7 +240,9 @@ docker exec supabase-db psql -U postgres -d postgres -v ON_ERROR_STOP=1 -f /tmp/
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | `403 RBAC: access denied` | 网关是 **Envoy**：`/rest/v1/`（OpenAPI 根，精确路径）要求 `apikey` 头**精确等于** `SERVICE_ROLE_KEY` | 管理类操作要 `apikey = service_role key`，只换 `Authorization` 没用 |
-| `permission denied for table vouchers` | 写权限硬化生效了，这是**预期行为** | 走 `call_rpc → post_voucher` |
+| `Unknown tool: 'insert_rows'` | 通用表写工具已从 MCP 移除，这是**预期行为** | 走 `call_rpc → post_voucher` |
+| `permission denied for table vouchers` | 写权限硬化生效了（绕过 MCP 直打 PostgREST 时也会遇到） | 走 `call_rpc → post_voucher` |
+| `permission denied for table audit_log` / `voucher_counters` | 迁移 006 收口了这两张表的写权限 | 正常，审计与计数器只能由函数写 |
 | `401` 且日志里反复出现取 token | Keycloak `accessTokenLifespan=300`，MCP 客户端静态 header 必然过期 | 开启 `Keycloak:AutoToken`（服务端自取并缓存） |
 | `null value in column "voucher_line_id"` | BEFORE 触发器 `return null` 会**静默取消** INSERT | BEFORE 触发器必须 `return new` |
 | `syntax error at or near "do"` | `INSERT ... SELECT ... ON CONFLICT` 解析歧义 | 把 SELECT 包进派生表 `from ( ... ) s` |

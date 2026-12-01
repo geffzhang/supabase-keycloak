@@ -7,6 +7,9 @@ Token 由 Keycloak 签发、Supabase 只验不签，`auth.users` 保持空表，
 方案 A（GoTrue 换发 token）在文末保留说明，**但它和"用户统一在 Keycloak"
 的要求冲突**：会让 GoTrue 在 `auth.users` 里建一份用户镜像，等于双份用户。
 
+> 📐 **想知道"为什么这样设计"**，看 **[DESIGN.md](DESIGN.md)** —— 七个关键决策的理由、
+> 三道写入锁、安全模型与可复现的验证证据。本 README 只讲"怎么做"。
+
 ## 为什么必须选 B
 
 | | 方案 A（GoTrue 包一层）| 方案 B（推荐）|
@@ -82,6 +85,7 @@ realm 会自动导入，含 seed 用户 `demo`（口令 `demo-password-change-me
 | `sql/finance/` | 财务分录系统：表结构、8 个分析视图、`post_voucher` 唯一写入口、Excel 导入 |
 | `scripts/import-excel.mjs` | Excel → 暂存 → 校验 → 落地（解析用 SheetJS，判定在库里）|
 | `AGENTS.md` | Agent 记账与分析规约：铁律、查询模板、排错速查表 |
+| `DESIGN.md` | **设计说明**：七个关键决策的理由、三道写入锁、安全模型、验证证据 |
 | `mcp-server/` | 自研 MCP 服务（C# / .NET 10）：PostgREST + Storage 的 9 个工具，AutoToken 模式 |
 | `docker-compose.mcp.yml` | MCP 服务的编排片段（`./scripts/start.sh --with-mcp` 会自动带上）|
 
