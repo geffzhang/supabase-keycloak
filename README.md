@@ -36,6 +36,9 @@ Token 由 Keycloak 签发、Supabase 只验不签，`auth.users` 保持空表，
 # 2') 顺带起 MCP 服务（可选，会多构建一个 .NET 镜像）
 ./scripts/start.sh --with-mcp
 
+# 2'') 可选：Storage 改用 S3 后端（pgsty/silo）+ CDN 缓存层
+./scripts/start.sh --with-silo
+
 # 3) 端到端验证
 KC_TEST_USER=demo KC_TEST_PASS=demo-password-change-me \
 KEYCLOAK_CLIENT_ID=supabase-verify \
@@ -75,6 +78,10 @@ realm 会自动导入，含 seed 用户 `demo`（口令 `demo-password-change-me
 | `docker-compose.keycloak.yml` | Keycloak + 自己的 Postgres，可独立 `up` |
 | `docker-compose.supabase-thirdparty.yml` | **方案 B**：rest/storage/realtime 注入 JWKS |
 | `docker-compose.supabase-auth.yml` | 方案 A 用（本场景不需要，保留备查）|
+| `docker-compose.silo.yml` | S3 后端 + CDN：pgsty/silo 服务、建桶任务、storage 覆盖、nginx 缓存 |
+| `cdn/nginx.conf` | CDN 缓存边界：只缓存 public bucket 匿名读，签名 URL 一律透传 |
+| `sql/storage-silo-rls.sql` | Storage 的 bucket 与 RLS：归属判据用 `owner_id`（不是 `owner`）|
+| `scripts/verify-storage.sh` | Storage 专项端到端判据（11 项，含两组负向门禁）|
 | `keycloak/realm-supabase.json` | 可导入 realm：两个 client、claim mapper、固定 UUID 的 demo 用户 |
 | `scripts/init-env.sh` | 从官方模板生成 `.env`：随机化密钥、重签 ANON/SERVICE_ROLE、自检 |
 | `scripts/start.sh` | 一键启动，处理顺序依赖与健康等待 |
@@ -227,6 +234,47 @@ Keycloak 的 `app_admin` **不会**变成 Postgres 角色。进库的 role 永�
 另外**不要用 `auth.uid()`**：sub 不是合法 UUID 时它抛异常而不是返回 null。
 统一用 `(select auth.jwt() ->> 'sub')`，外层 `select` 是为了走 InitPlan 缓存
 （否则每个 policy 对每行都要重新解析一次 json）。
+
+### Storage 的归属列是 `owner_id`，不是 `owner`
+
+`storage.objects` 有两列：`owner`（uuid）和 `owner_id`（text）。实测 storage-api
+v1.89.12 的写库逻辑是：JWT sub 原样写进 `owner_id`，只有 sub 恰好是 UUID 时才
+**同时**写进 `owner`。所以 RLS 必须比对 `owner_id`：
+
+```sql
+create policy "own files" on storage.objects for select to authenticated
+using (bucket_id = 'documents'
+       and owner_id = (select auth.jwt() ->> 'sub'));
+```
+
+用 `owner` 比对会在外部用户 / user storage 的 sub（`f:provider:xxx`）上直接 500。
+完整策略见 `sql/storage-silo-rls.sql`。
+
+### S3 后端 + CDN（`--with-silo`）
+
+文件默认落在 `volumes/storage` 本地盘。加 `--with-silo` 后改用
+[pgsty/silo](https://github.com/pgsty/silo)（MinIO 上游停止社区分发后由 Pigsty
+维护的 fork，保留 S3 协议与 `MINIO_*` 变量）作 S3 后端，并在 :8100 起一层
+nginx CDN。
+
+**换后端不改权限模型。** RLS 还是上面那套，只是文件字节存在 S3。CDN 的缓存
+边界是安全关键：
+
+| 路径 | 是否缓存 | 原因 |
+|---|---|---|
+| `/storage/v1/object/public/*` | ✅ 1h | public bucket 本来匿名可读，缓存不扩大权限 |
+| `/object/sign/*`、`/object/<bucket>/*` | ❌ BYPASS | 签名 URL 带 token，进共享缓存等于越权 |
+| 带 `Authorization` 的任何请求 | ❌ BYPASS | 防止不同用户身份内容串号 |
+
+公开 bucket 仍要求 `apikey` 头（Envoy 网关契约），它是公开的全站一致值，
+可以进缓存 key。`storage-api` 对公开对象返回 `cache-control: no-cache`，
+nginx 配置里显式忽略该头，否则 CDN 永不命中。
+
+专项验证（11 项，含负向门禁）：
+
+```bash
+./scripts/verify-storage.sh
+```
 
 ## 业务逻辑放哪：Postgres 函数 vs Edge Function
 

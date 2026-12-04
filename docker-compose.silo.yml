@@ -1,0 +1,99 @@
+# Storage S3 后端 + CDN 覆盖层（配合方案 B 使用）。
+#
+#   ./scripts/start.sh --with-silo        # 方案 B + Silo + CDN
+#   docker compose -f docker-compose.yml \
+#                  -f docker-compose.supabase-thirdparty.yml \
+#                  -f docker-compose.keycloak.yml \
+#                  -f docker-compose.silo.yml up -d
+#
+# 设计要点：
+#   1. 文件落到 pgsty/silo（S3 兼容），不再是本地 ./volumes/storage 磁盘。
+#      pgsty/silo 是 MinIO 上游停更后由 Pigsty 维护的 fork，保留 MINIO_* 变量、
+#      S3 协议与 mcli 客户端，镜像内自带 mcli，无需额外拉 minio-client 镜像。
+#   2. CDN 只缓存【公开 bucket】的读路径。私有 bucket 必须走签名 URL，
+#      签名 URL 带 token，不能进共享缓存，否则会绕过 RLS。
+#   3. 权限不因为换后端而改变：storage.objects 的 RLS 由 sql/storage-silo-rls.sql
+#      定义，判据用 owner_id（text）而不是 owner（uuid）。见该文件注释。
+#   4. 宿主机端口 19000/19001：9000 已被 Keycloak 管理口占用，不能复用。
+#      容器之间仍走 silo:9000，不受宿主机映射影响。
+#
+# 镜像固定到 tag 而不是 latest：silo 是 fork，上游行为可能变，生产必须 pin。
+
+services:
+  silo:
+    container_name: supabase-silo
+    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${SILO_ROOT_USER:-supabase}
+      MINIO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:?set SILO_ROOT_PASSWORD in .env (init-env.sh generates it)}
+    # health/live 无需鉴权，适合做健康检查；/minio/health/ready 会查磁盘。
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    command: server /data --console-address ":9001"
+    ports:
+      # 仅本机暴露：S3 API 与 Console 不需要对外开放，走 CDN / 网关即可。
+      - "127.0.0.1:${SILO_S3_PORT:-19000}:9000"
+      - "127.0.0.1:${SILO_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - ./volumes/silo:/data:z
+
+  # 一次性建桶任务。silo 镜像自带 mcli，用它建桶，避免再拉一个客户端镜像。
+  # --ignore-existing 让它在重启时也幂等。
+  silo-init:
+    container_name: supabase-silo-init
+    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    restart: "no"
+    depends_on:
+      silo:
+        condition: service_healthy
+    environment:
+      SILO_ROOT_USER: ${SILO_ROOT_USER:-supabase}
+      SILO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:?set SILO_ROOT_PASSWORD in .env}
+      SILO_BUCKET: ${SILO_BUCKET:-supabase-storage}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        mcli alias set local http://silo:9000 "$$SILO_ROOT_USER" "$$SILO_ROOT_PASSWORD"
+        # S3 后端只有一个物理桶；storage-api 的逻辑 bucket（documents/assets）
+        # 是 storage.buckets 表里的行，由 sql/storage-silo-rls.sql 创建，
+        # 在 S3 里表现为该物理桶下的路径前缀。
+        mcli mb --ignore-existing local/"$$SILO_BUCKET"
+        echo "physical bucket ready: $$SILO_BUCKET"
+
+  storage:
+    depends_on:
+      silo-init:
+        condition: service_completed_successfully
+    environment:
+      STORAGE_BACKEND: s3
+      GLOBAL_S3_ENDPOINT: http://silo:9000
+      GLOBAL_S3_FORCE_PATH_STYLE: "true"
+      GLOBAL_S3_BUCKET: ${SILO_BUCKET:-supabase-storage}
+      AWS_ACCESS_KEY_ID: ${SILO_ROOT_USER:-supabase}
+      AWS_SECRET_ACCESS_KEY: ${SILO_ROOT_PASSWORD:?set SILO_ROOT_PASSWORD in .env}
+      # S3 后端的对象不走本地卷，但 imgproxy 做图片变换时仍需读本地缓存。
+      # 保留挂载，避免 ENABLE_IMAGE_TRANSFORMATION 路径找不到目录。
+
+  # CDN 缓存层：只缓存公开 bucket 的匿名读，签名 URL / 私有对象一律透传。
+  # RLS 仍在 storage-api 处生效；CDN 拿到的是已经过 RLS 放行的公开对象。
+  cdn:
+    container_name: supabase-cdn
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - api-gw
+    ports:
+      - "${CDN_PORT:-8100}:80"
+    volumes:
+      - ./cdn/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5

@@ -7,6 +7,9 @@ KC_IMAGE=quay.io/keycloak/keycloak:26.0
 #   docker-compose.keycloak.yml             Keycloak 服务 + 方案 B 注入 + 安全加固
 #   docker-compose.supabase-thirdparty.yml  仅 rest/storage/realtime 的 JWKS 注入
 #   docker-compose.supabase-auth.yml        仅方案 A 的 GoTrue provider 配置
+#   docker-compose.silo.yml                  S3 后端(pgsty/silo) + CDN 覆盖
+#   cdn/nginx.conf                           CDN 缓存边界（非 volumes/ 内，不碰基线）
+#   sql/storage-silo-rls.sql                 Storage bucket 与 RLS（owner_id 判据）
 #
 # 升级 Supabase：
 #   1. 用新 commit 的 docker/ 覆盖本目录的 docker-compose.yml 与 volumes/

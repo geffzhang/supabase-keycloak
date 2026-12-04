@@ -54,6 +54,8 @@ LOGFLARE_PUBLIC=$(rand 32)
 LOGFLARE_PRIVATE=$(rand 32)
 KC_ADMIN_PW=$(alnum 18)
 KC_DB_PW=$(alnum 24)
+# Silo 的 S3 凭证。MinIO 要求密码至少 8 字符，这里给 24 位字母数字。
+SILO_ROOT_PW=$(alnum 24)
 
 # ── 2. 用 JWT_SECRET 重签 ANON_KEY / SERVICE_ROLE_KEY ──────────
 SIGNED=$(JWT_SECRET="$JWT_SECRET" "$PY" - <<'PY'
@@ -142,6 +144,22 @@ KC_SCHEME=http
 # Keycloak 公钥 + 上面 JWT_SECRET 的 oct 密钥，合并后的一整个 JWKS。
 # 留空时方案 B 的 rest/storage/realtime 会验签失败。
 KEYCLOAK_JWKS=
+
+# ── Storage S3 后端 + CDN（由 --with-silo 启用）───────────────────
+# pgsty/silo 是 MinIO 上游停止社区分发后由 Pigsty 维护的 fork，
+# 保留 MINIO_* 变量、S3 协议与 mcli。凭证由本脚本随机生成。
+SILO_ROOT_USER=supabase
+SILO_ROOT_PASSWORD=${SILO_ROOT_PW}
+# S3 物理桶：逻辑 bucket（documents/assets）是 storage.buckets 里的行，
+# 在 S3 里表现为这个桶下的路径前缀。
+SILO_BUCKET=supabase-storage
+SILO_BUCKET_PRIVATE=documents
+SILO_BUCKET_PUBLIC=assets
+# 宿主机映射：9000 已被 Keycloak 管理口占用
+SILO_S3_PORT=19000
+SILO_CONSOLE_PORT=19001
+# CDN 对外端口。只缓存 public bucket 的匿名读，签名 URL 一律透传。
+CDN_PORT=8100
 EOF
 
 chmod 600 "$ENV_FILE"
@@ -196,8 +214,9 @@ fi
 
 cat <<'EOF'
 下一步：
-  ./scripts/start.sh        # 一键起 Keycloak + Supabase
-  ./scripts/verify.sh b     # 端到端验证
+  ./scripts/start.sh              # 一键起 Keycloak + Supabase（文件后端）
+  ./scripts/start.sh --with-silo  # 改用 S3 后端 + CDN
+  ./scripts/verify.sh b           # 端到端验证
 
 上线前必改：
   - KEYCLOAK_ADMIN_PASSWORD（本文件已随机生成，但建议记进你的密钥库）
