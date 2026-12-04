@@ -421,6 +421,7 @@ volumes/snippets/*
 !volumes/snippets/.gitkeep
 volumes/functions/main/*.generated.ts
 volumes/logs/vector.log
+volumes/
 
 # Keycloak 数据库卷（compose 命名卷，一般不在仓库里，兜底）
 keycloak-db-data/
