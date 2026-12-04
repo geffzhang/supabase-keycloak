@@ -292,6 +292,24 @@ public bucket 的匿名读  → 缓存（本来谁都能读，缓存不扩大权
 每次覆盖上传都会生成一个新版本对象名，已发布的 URL 内容不可变。
 缓存 1 小时不会读到旧内容。
 
+### Studio 独立端口：认证不能省
+
+Studio 用 `POSTGRES_USER_READ_WRITE: postgres`，是整套栈里权限最高的控制台。
+基线里它只在 `api-gw:8000` 的 `/` 路径下，由 Envoy 的 Basic Auth 保护；但 8000
+同时承载所有 API，无法单独给 Studio 配域名和证书。
+
+`--studio-public` 在 3001 起一层 nginx 反代，把 Studio 单独暴露。**认证复用同一个
+`DASHBOARD_PASSWORD`**，格式也和 Envoy 一致（`{SHA}<base64>`），由 `init-env.sh`
+生成 htpasswd。这样两个入口的口令永远同步，不会出现「改了一个忘了另一个」。
+
+判据必须有负向：`verify-studio.sh` 同时验无密码 401、错密码 401、正确密码 200。
+只验「正确密码能进」的话，把认证整体关掉判据照样绿。假绿测试也做过：把
+htpasswd 换成错误密码，第 3 步立刻红。
+
+日志 overlay 的判据走独立实现：不猜 Logflare 的 HTTP API（1.50.15 的 `/api/logs`
+返回的是 HTML 登录页），而是直接查 Postgres `_analytics.log_events_*` 表里的
+唯一标记。查「任意日志非空」会在旧日志存在时假绿，所以每次用新 UUID 标记。
+
 ### 为什么判据必须钉在 `owner_id`
 
 storage-api v1.89.12 的写库代码（`dist/storage/database/pg.js`）里：

@@ -5,6 +5,8 @@
 #   ./scripts/start.sh --plan-a     # 方案 A（GoTrue 换发 token）
 #   ./scripts/start.sh --with-mcp   # 额外起 MCP 服务（http://localhost:5001/mcp）
 #   ./scripts/start.sh --with-silo  # Storage 改用 pgsty/silo S3 后端 + CDN
+#   ./scripts/start.sh --studio-public  # Studio 独立端口 3001（带 Basic Auth）
+#   ./scripts/start.sh --with-logs  # 启用 Logflare + Vector，Studio Logs 菜单可用
 #
 # 顺序是硬依赖，不能并行：
 #   1. Keycloak 必须健康，否则拿不到 JWKS
@@ -17,6 +19,8 @@ cd "$(dirname "$0")/.."
 MODE="b"
 WITH_MCP="false"
 WITH_SILO="false"
+WITH_STUDIO_PUBLIC="false"
+WITH_LOGS="false"
 ARGS=("$@")
 for arg in "${ARGS[@]}"; do
   case "$arg" in
@@ -24,7 +28,9 @@ for arg in "${ARGS[@]}"; do
     --plan-b|plan-b|b) MODE="b" ;;
     --with-mcp) WITH_MCP="true" ;;
     --with-silo) WITH_SILO="true" ;;
-    *) echo "未知参数: $arg（可用 --plan-a / --plan-b / --with-mcp / --with-silo）" >&2; exit 2 ;;
+    --studio-public) WITH_STUDIO_PUBLIC="true" ;;
+    --with-logs) WITH_LOGS="true" ;;
+    *) echo "未知参数: $arg（可用 --plan-a / --plan-b / --with-mcp / --with-silo / --studio-public / --with-logs）" >&2; exit 2 ;;
   esac
 done
 
@@ -52,6 +58,16 @@ if [ "$WITH_SILO" = "true" ]; then
   # S3 后端 + CDN。必须在 thirdparty override 之后叠加：
   # 它只覆盖 STORAGE_BACKEND 相关变量，不碰 JWT_JWKS。
   FILES+=(-f docker-compose.silo.yml)
+fi
+if [ "$WITH_LOGS" = "true" ]; then
+  # 官方 logs overlay：analytics(Logflare) + vector，并打开 Studio 的 Logs 菜单。
+  # 与方案 A/B 无关，但 studio 的 depends_on 会等 analytics healthy。
+  FILES+=(-f docker-compose.logs.yml)
+fi
+if [ "$WITH_STUDIO_PUBLIC" = "true" ]; then
+  # Studio 独立端口，带 Basic Auth（htpasswd 由 init-env.sh 生成）
+  [ -f studio/htpasswd ] || die "缺 studio/htpasswd，重跑 ./scripts/init-env.sh --force 生成（注意会作废现有数据）"
+  FILES+=(-f docker-compose.studio.yml)
 fi
 
 step() { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
@@ -205,6 +221,42 @@ if [ "$WITH_SILO" = "true" ]; then
   done
 fi
 
+if [ "$WITH_LOGS" = "true" ]; then
+  step "等待日志服务就绪"
+  for svc in analytics vector; do
+    printf '  %-10s' "$svc"
+    ok=0
+    for _ in $(seq 1 120); do
+      cid=$(docker compose "${FILES[@]}" ps -q "$svc" 2>/dev/null | head -1)
+      if [ -z "$cid" ]; then printf '.'; sleep 2; continue; fi
+      st=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || echo none)
+      case "$st" in
+        healthy|running) echo " $st"; ok=1; break ;;
+        *) printf '.' ;;
+      esac
+      sleep 2
+    done
+    [ "$ok" = "1" ] || die " $svc 在 240 秒内未就绪，查看: docker logs $cid --tail 80"
+  done
+fi
+
+if [ "$WITH_STUDIO_PUBLIC" = "true" ]; then
+  step "等待 Studio 独立端口就绪"
+  printf '  %-10s' "studio-pub"
+  ok=0
+  for _ in $(seq 1 90); do
+    cid=$(docker compose "${FILES[@]}" ps -q studio-public 2>/dev/null | head -1)
+    if [ -z "$cid" ]; then printf '.'; sleep 2; continue; fi
+    st=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || echo none)
+    case "$st" in
+      healthy|running) echo " $st"; ok=1; break ;;
+      *) printf '.' ;;
+    esac
+    sleep 2
+  done
+  [ "$ok" = "1" ] || die " studio-public 在 180 秒内未就绪，查看: docker logs $cid --tail 80"
+fi
+
 if [ "$WITH_MCP" = "true" ]; then
   step "7/7 等待 MCP 就绪"
   printf '  %-10s' "mcp"
@@ -246,6 +298,21 @@ if [ "$WITH_SILO" = "true" ]; then
   Storage S3   http://localhost:${CDN_PORT_OUT}   (CDN，只缓存 public bucket)
   Silo Console http://localhost:19001            (账号见 .env 的 SILO_ROOT_USER)
   Storage 专项 ./scripts/verify-storage.sh b
+EOF
+fi
+if [ "$WITH_STUDIO_PUBLIC" = "true" ]; then
+  STUDIO_PORT_OUT=$(env_get STUDIO_PORT); STUDIO_PORT_OUT="${STUDIO_PORT_OUT:-3001}"
+  cat <<EOF
+
+  Studio 独立   http://localhost:${STUDIO_PORT_OUT}  (Basic Auth，密码见 .env)
+  Studio 专项   ./scripts/verify-studio.sh
+EOF
+fi
+if [ "$WITH_LOGS" = "true" ]; then
+  cat <<EOF
+
+  Logs Explorer  Studio 左侧 Logs 菜单（Logflare + Vector 已启用）
+  Logs 专项      ./scripts/verify-logs.sh
 EOF
 fi
 cat <<EOF

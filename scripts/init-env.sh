@@ -160,9 +160,31 @@ SILO_S3_PORT=19000
 SILO_CONSOLE_PORT=19001
 # CDN 对外端口。只缓存 public bucket 的匿名读，签名 URL 一律透传。
 CDN_PORT=8100
+
+# ── Studio 独立端口 + 日志 overlay ─────────────────────────────
+# 独立端口直连 Studio（带 Basic Auth，密码同 DASHBOARD_PASSWORD）。
+# 8000 仍是 API 网关，3001 只给 Studio，便于单独配 HTTPS 反代。
+STUDIO_PORT=3001
 EOF
 
 chmod 600 "$ENV_FILE"
+
+# ── 4b. Studio 独立端口的 htpasswd ─────────────────────────────
+# 与 Envoy 的 docker-entrypoint.sh 用同一个算法：
+#   openssl sha1 -binary | openssl base64  →  "<user>:{SHA}<base64>"
+# nginx 的 auth_basic_user_file 原生支持 {SHA}，无需额外工具。
+mkdir -p studio
+DASHBOARD_USERNAME=$(grep -E '^DASHBOARD_USERNAME=' "$ENV_FILE" | head -1 | cut -d= -f2-)
+DASHBOARD_USERNAME="${DASHBOARD_USERNAME:-supabase}"
+DASHBOARD_USERNAME="$DASHBOARD_USERNAME" DASHBOARD_PASSWORD="$DASHBOARD_PASSWORD" "$PY" - <<'PY'
+import base64, hashlib, os
+user = os.environ["DASHBOARD_USERNAME"]
+pw = os.environ["DASHBOARD_PASSWORD"]
+h = base64.b64encode(hashlib.sha1(pw.encode()).digest()).decode()
+with open("studio/htpasswd", "w", encoding="utf-8", newline="\n") as f:
+    f.write("%s:{SHA}%s\n" % (user, h))
+PY
+chmod 600 studio/htpasswd
 
 # ── 5. 自检 ───────────────────────────────────────────────────
 echo "已生成 $ENV_FILE（权限 600）"
@@ -216,6 +238,8 @@ cat <<'EOF'
 下一步：
   ./scripts/start.sh              # 一键起 Keycloak + Supabase（文件后端）
   ./scripts/start.sh --with-silo  # 改用 S3 后端 + CDN
+  ./scripts/start.sh --studio-public  # Studio 独立端口 3001（Basic Auth）
+  ./scripts/start.sh --with-logs      # Logflare + Vector，Studio Logs 可用
   ./scripts/verify.sh b           # 端到端验证
 
 上线前必改：

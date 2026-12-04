@@ -39,6 +39,9 @@ Token 由 Keycloak 签发、Supabase 只验不签，`auth.users` 保持空表，
 # 2'') 可选：Storage 改用 S3 后端（pgsty/silo）+ CDN 缓存层
 ./scripts/start.sh --with-silo
 
+# 2''') 可选：Studio 独立端口 3001（Basic Auth）+ 日志（Logflare/Vector）
+./scripts/start.sh --studio-public --with-logs
+
 # 3) 端到端验证
 KC_TEST_USER=demo KC_TEST_PASS=demo-password-change-me \
 KEYCLOAK_CLIENT_ID=supabase-verify \
@@ -61,6 +64,13 @@ KEYCLOAK_HOST=localhost:8081 KC_SCHEME=http \
 **服务地址**：Supabase API `http://localhost:8000`（Studio 同址，Basic Auth 密码见
 `.env` 的 `DASHBOARD_PASSWORD`）、Keycloak `http://localhost:8081`（管理员见 `.env`）。
 
+| 可选开关 | 新增地址 | 说明 |
+|---|---|---|
+| `--studio-public` | `http://localhost:3001` | Studio 独立端口，仍带 Basic Auth（同 `DASHBOARD_PASSWORD`）。便于单独配 HTTPS 反代 |
+| `--with-silo` | `http://localhost:8100` | Storage 的 CDN 入口，只缓存 public bucket |
+| `--with-logs` | Studio 左侧 Logs 菜单 | Logflare + Vector，日志落到 `_analytics` schema |
+| `--with-mcp` | `http://localhost:5001/mcp` | MCP 服务（Streamable HTTP）|
+
 加了 `--with-mcp` 还会起 MCP 服务：`http://localhost:5001/mcp`（Streamable HTTP）。
 本机直跑（不走容器）：`./mcp-server/run-mcp.sh` 或 `.\mcp-server\run-mcp.ps1`。
 
@@ -82,6 +92,12 @@ realm 会自动导入，含 seed 用户 `demo`（口令 `demo-password-change-me
 | `cdn/nginx.conf` | CDN 缓存边界：只缓存 public bucket 匿名读，签名 URL 一律透传 |
 | `sql/storage-silo-rls.sql` | Storage 的 bucket 与 RLS：归属判据用 `owner_id`（不是 `owner`）|
 | `scripts/verify-storage.sh` | Storage 专项端到端判据（11 项，含两组负向门禁）|
+| `docker-compose.studio.yml` | Studio 独立端口 3001（nginx 反代 + Basic Auth）|
+| `studio/nginx.conf` | Studio 反代配置；密码文件 `studio/htpasswd` 由 init-env.sh 生成（gitignore）|
+| `scripts/verify-studio.sh` | Studio 独立端口判据（无密码/错密码 401 + 正确密码 200）|
+| `docker-compose.logs.yml` | 官方 logs overlay（同基线 commit）：Logflare + Vector |
+| `logs/vector.yml` | 官方 Vector 采集配置（同基线 commit）|
+| `scripts/verify-logs.sh` | 日志链路判据：唯一标记 → 查 `_analytics` 后端表 |
 | `keycloak/realm-supabase.json` | 可导入 realm：两个 client、claim mapper、固定 UUID 的 demo 用户 |
 | `scripts/init-env.sh` | 从官方模板生成 `.env`：随机化密钥、重签 ANON/SERVICE_ROLE、自检 |
 | `scripts/start.sh` | 一键启动，处理顺序依赖与健康等待 |
@@ -190,6 +206,24 @@ Keycloak 17 之后路径前缀去掉了。`https://kc/auth/realms/x` 会 404，
 - **用户身份则是 `apikey` 用 anon key + `Authorization` 用 Keycloak token**：
   Envoy 的 Lua 过滤器把 `apikey` 翻译成对应 JWT 下发给 PostgREST，而客户端自己带的
   Bearer token 才是 PostgREST 实际验签的对象，RLS 按它生效。
+
+## Studio 能做什么、不能做什么
+
+Studio 自带**可视化表编辑**（Table Editor，走 `supabase/postgres-meta`）和 **SQL
+编辑器**。日志管理（Logs Explorer）从 2026-06 起被官方拆成 opt-in overlay，基线
+`docker-compose.yml` 里写死了 `ENABLED_FEATURES_LOGS_ALL: "false"`，所以默认没有
+Logs 菜单。加 `--with-logs` 才会起 Logflare + Vector 并打开菜单。
+
+两个必须知道的边界：
+
+1. **方案 B 下 Studio 的 Authentication → Users 是空的。** `auth.users` 保持空表，
+   用户只在 Keycloak。这不是故障。
+2. **不要在 SQL 编辑器里直接改业务表。** Studio 用 `POSTGRES_USER_READ_WRITE: postgres`，
+   等于超级用户，会绕过三道写入锁。查询没问题，写入要走 `sql/finance/` 的受校验函数。
+
+Studio 公开访问用 `--studio-public`（独立端口 3001，仍带 Basic Auth）。**不要裸奔**：
+Studio 持有 Postgres 超级用户权限，生产环境必须在 3001 前面挂 TLS 终止（Caddy /
+云负载均衡），且不要把 Basic Auth 当成唯一防线。
 
 ## 客户端怎么接
 

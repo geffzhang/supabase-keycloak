@@ -431,3 +431,6 @@ keycloak-db-data/
 .verify-*
 .kc-*
 *.env.tmp
+
+# Studio 独立端口用 Basic Auth 密码文件（由 init-env.sh 生成，含密码 hash）
+studio/htpasswd
