@@ -267,6 +267,65 @@ AWS Labs 的 server 提供 `--privilege_check` 直接拒绝 `BYPASSRLS` 角色�
 | 改 / 删审计日志 | ❌ | 权限已撤销 → 403 |
 | DDL | ❌ | MCP 无 DDL 能力；走 psql |
 
+### Storage 换 S3 后端：权限模型不变，缓存边界要重新划
+
+文件默认存在本地盘。`--with-silo` 把 `storage-api` 的后端切到 pgsty/silo，
+文件字节落 S3。**这不是权限决策，是存储决策**，`storage.objects` 的 RLS
+一行没改。真正需要重新设计的是 CDN：加了缓存层之后，「谁可读」不再只由
+RLS 决定，缓存也可能成为一条读取路径。
+
+所以 CDN 的缓存边界按「这条路径是否本来就匿名可读」来划：
+
+```
+public bucket 的匿名读  → 缓存（本来谁都能读，缓存不扩大权限）
+签名 URL / 私有对象读    → BYPASS（带 token，进共享缓存 = 把私有文件公开）
+带 Authorization 的请求 → BYPASS（否则不同用户的身份内容会串号）
+```
+
+这里有个容易踩空的地方：公开 bucket 仍然要求 `apikey` 头，因为 Envoy 网关
+对所有 `/storage/v1/*` 都查这个头。`apikey` 是公开的全站一致值，进缓存 key
+是安全的；`Authorization` 则必须 bypass。nginx 配置里两条都写死了，
+并由 `verify-storage.sh` 第 10、11 步用 `X-Cache-Status` 判据守住。
+
+另一个反直觉的点：`storage-api` 对公开对象返回 `cache-control: no-cache`。
+照它做的话 CDN 永远 MISS，等于没接。之所以能安全忽略，是因为 S3 模式下
+每次覆盖上传都会生成一个新版本对象名，已发布的 URL 内容不可变。
+缓存 1 小时不会读到旧内容。
+
+### Studio 独立端口：认证不能省
+
+Studio 用 `POSTGRES_USER_READ_WRITE: postgres`，是整套栈里权限最高的控制台。
+基线里它只在 `api-gw:8000` 的 `/` 路径下，由 Envoy 的 Basic Auth 保护；但 8000
+同时承载所有 API，无法单独给 Studio 配域名和证书。
+
+`--studio-public` 在 3001 起一层 nginx 反代，把 Studio 单独暴露。**认证复用同一个
+`DASHBOARD_PASSWORD`**，格式也和 Envoy 一致（`{SHA}<base64>`），由 `init-env.sh`
+生成 htpasswd。这样两个入口的口令永远同步，不会出现「改了一个忘了另一个」。
+
+判据必须有负向：`verify-studio.sh` 同时验无密码 401、错密码 401、正确密码 200。
+只验「正确密码能进」的话，把认证整体关掉判据照样绿。假绿测试也做过：把
+htpasswd 换成错误密码，第 3 步立刻红。
+
+日志 overlay 的判据走独立实现：不猜 Logflare 的 HTTP API（1.50.15 的 `/api/logs`
+返回的是 HTML 登录页），而是直接查 Postgres `_analytics.log_events_*` 表里的
+唯一标记。查「任意日志非空」会在旧日志存在时假绿，所以每次用新 UUID 标记。
+
+### 为什么判据必须钉在 `owner_id`
+
+storage-api v1.89.12 的写库代码（`dist/storage/database/pg.js`）里：
+
+```js
+owner:    isUuid(data.owner) ? data.owner : undefined,
+owner_id: data.owner,
+```
+
+sub 原样进 `owner_id`（text），只有 sub 是 UUID 时才另外写 `owner`（uuid）。
+方案 B 的 sub 来自 Keycloak，外部用户或 user storage 可能是 `f:provider:xxx`。
+比对 `owner` 会让这类租户上传直接 500，比对 `owner_id` 才成立。
+
+判据本身也用两个独立实现交叉核对：sub 从 JWT 解出，owner_id 从 psql 查，
+两边逐字比对。都从 token 取的话，「token 解析错了」会让两边同错而假绿。
+
 ---
 
 ## 4. 证据

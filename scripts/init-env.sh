@@ -54,6 +54,8 @@ LOGFLARE_PUBLIC=$(rand 32)
 LOGFLARE_PRIVATE=$(rand 32)
 KC_ADMIN_PW=$(alnum 18)
 KC_DB_PW=$(alnum 24)
+# Silo 的 S3 凭证。MinIO 要求密码至少 8 字符，这里给 24 位字母数字。
+SILO_ROOT_PW=$(alnum 24)
 
 # ── 2. 用 JWT_SECRET 重签 ANON_KEY / SERVICE_ROLE_KEY ──────────
 SIGNED=$(JWT_SECRET="$JWT_SECRET" "$PY" - <<'PY'
@@ -142,9 +144,47 @@ KC_SCHEME=http
 # Keycloak 公钥 + 上面 JWT_SECRET 的 oct 密钥，合并后的一整个 JWKS。
 # 留空时方案 B 的 rest/storage/realtime 会验签失败。
 KEYCLOAK_JWKS=
+
+# ── Storage S3 后端 + CDN（由 --with-silo 启用）───────────────────
+# pgsty/silo 是 MinIO 上游停止社区分发后由 Pigsty 维护的 fork，
+# 保留 MINIO_* 变量、S3 协议与 mcli。凭证由本脚本随机生成。
+SILO_ROOT_USER=supabase
+SILO_ROOT_PASSWORD=${SILO_ROOT_PW}
+# S3 物理桶：逻辑 bucket（documents/assets）是 storage.buckets 里的行，
+# 在 S3 里表现为这个桶下的路径前缀。
+SILO_BUCKET=supabase-storage
+SILO_BUCKET_PRIVATE=documents
+SILO_BUCKET_PUBLIC=assets
+# 宿主机映射：9000 已被 Keycloak 管理口占用
+SILO_S3_PORT=19000
+SILO_CONSOLE_PORT=19001
+# CDN 对外端口。只缓存 public bucket 的匿名读，签名 URL 一律透传。
+CDN_PORT=8100
+
+# ── Studio 独立端口 + 日志 overlay ─────────────────────────────
+# 独立端口直连 Studio（带 Basic Auth，密码同 DASHBOARD_PASSWORD）。
+# 8000 仍是 API 网关，3001 只给 Studio，便于单独配 HTTPS 反代。
+STUDIO_PORT=3001
 EOF
 
 chmod 600 "$ENV_FILE"
+
+# ── 4b. Studio 独立端口的 htpasswd ─────────────────────────────
+# 与 Envoy 的 docker-entrypoint.sh 用同一个算法：
+#   openssl sha1 -binary | openssl base64  →  "<user>:{SHA}<base64>"
+# nginx 的 auth_basic_user_file 原生支持 {SHA}，无需额外工具。
+mkdir -p studio
+DASHBOARD_USERNAME=$(grep -E '^DASHBOARD_USERNAME=' "$ENV_FILE" | head -1 | cut -d= -f2-)
+DASHBOARD_USERNAME="${DASHBOARD_USERNAME:-supabase}"
+DASHBOARD_USERNAME="$DASHBOARD_USERNAME" DASHBOARD_PASSWORD="$DASHBOARD_PASSWORD" "$PY" - <<'PY'
+import base64, hashlib, os
+user = os.environ["DASHBOARD_USERNAME"]
+pw = os.environ["DASHBOARD_PASSWORD"]
+h = base64.b64encode(hashlib.sha1(pw.encode()).digest()).decode()
+with open("studio/htpasswd", "w", encoding="utf-8", newline="\n") as f:
+    f.write("%s:{SHA}%s\n" % (user, h))
+PY
+chmod 600 studio/htpasswd
 
 # ── 5. 自检 ───────────────────────────────────────────────────
 echo "已生成 $ENV_FILE（权限 600）"
@@ -196,8 +236,11 @@ fi
 
 cat <<'EOF'
 下一步：
-  ./scripts/start.sh        # 一键起 Keycloak + Supabase
-  ./scripts/verify.sh b     # 端到端验证
+  ./scripts/start.sh              # 一键起 Keycloak + Supabase（文件后端）
+  ./scripts/start.sh --with-silo  # 改用 S3 后端 + CDN
+  ./scripts/start.sh --studio-public  # Studio 独立端口 3001（Basic Auth）
+  ./scripts/start.sh --with-logs      # Logflare + Vector，Studio Logs 可用
+  ./scripts/verify.sh b           # 端到端验证
 
 上线前必改：
   - KEYCLOAK_ADMIN_PASSWORD（本文件已随机生成，但建议记进你的密钥库）

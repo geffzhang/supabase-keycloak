@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # 一键启动：Keycloak 先行（要拿 JWKS），再起 Supabase。
 #
-#   ./scripts/start.sh              # 方案 B（默认）
+#   ./scripts/start.sh              # 方案 B（默认，Storage 用本地文件后端）
 #   ./scripts/start.sh --plan-a     # 方案 A（GoTrue 换发 token）
 #   ./scripts/start.sh --with-mcp   # 额外起 MCP 服务（http://localhost:5001/mcp）
+#   ./scripts/start.sh --with-silo  # Storage 改用 pgsty/silo S3 后端 + CDN
+#   ./scripts/start.sh --studio-public  # Studio 独立端口 3001（带 Basic Auth）
+#   ./scripts/start.sh --with-logs  # 启用 Logflare + Vector，Studio Logs 菜单可用
 #
 # 顺序是硬依赖，不能并行：
 #   1. Keycloak 必须健康，否则拿不到 JWKS
@@ -15,12 +18,28 @@ cd "$(dirname "$0")/.."
 
 MODE="b"
 WITH_MCP="false"
-case "${1:-}" in
-  --plan-a|plan-a|a) MODE="a" ;;
-  --plan-b|plan-b|b|"") MODE="b" ;;
-  --with-mcp) MODE="b"; WITH_MCP="true" ;;
-  *) echo "未知参数: $1（可用 --plan-a / --plan-b / --with-mcp）" >&2; exit 2 ;;
-esac
+WITH_SILO="false"
+WITH_STUDIO_PUBLIC="false"
+WITH_LOGS="false"
+ARGS=("$@")
+for arg in "${ARGS[@]}"; do
+  case "$arg" in
+    --plan-a|plan-a|a) MODE="a" ;;
+    --plan-b|plan-b|b) MODE="b" ;;
+    --with-mcp) WITH_MCP="true" ;;
+    --with-silo) WITH_SILO="true" ;;
+    --studio-public) WITH_STUDIO_PUBLIC="true" ;;
+    --with-logs) WITH_LOGS="true" ;;
+    *) echo "未知参数: $arg（可用 --plan-a / --plan-b / --with-mcp / --with-silo / --studio-public / --with-logs）" >&2; exit 2 ;;
+  esac
+done
+
+# Silo 是方案 B 的 Storage 后端扩展；方案 A 下 storage 不验 Keycloak token，
+# Logic bucket 的 RLS 语义会不一致，这里直接拒绝组合，避免半残状态。
+if [ "$WITH_SILO" = "true" ] && [ "$MODE" = "a" ]; then
+  echo "--with-silo 依赖方案 B（Storage 验 Keycloak JWT），不能与 --plan-a 同用" >&2
+  exit 2
+fi
 
 FILES=(-f docker-compose.yml)
 if [ "$MODE" = "a" ]; then
@@ -34,6 +53,21 @@ FILES+=(-f docker-compose.keycloak.yml)
 if [ "$WITH_MCP" = "true" ]; then
   # MCP 服务不是核心依赖，默认不起；要起就显式加 --with-mcp
   FILES+=(-f docker-compose.mcp.yml)
+fi
+if [ "$WITH_SILO" = "true" ]; then
+  # S3 后端 + CDN。必须在 thirdparty override 之后叠加：
+  # 它只覆盖 STORAGE_BACKEND 相关变量，不碰 JWT_JWKS。
+  FILES+=(-f docker-compose.silo.yml)
+fi
+if [ "$WITH_LOGS" = "true" ]; then
+  # 官方 logs overlay：analytics(Logflare) + vector，并打开 Studio 的 Logs 菜单。
+  # 与方案 A/B 无关，但 studio 的 depends_on 会等 analytics healthy。
+  FILES+=(-f docker-compose.logs.yml)
+fi
+if [ "$WITH_STUDIO_PUBLIC" = "true" ]; then
+  # Studio 独立端口，带 Basic Auth（htpasswd 由 init-env.sh 生成）
+  [ -f studio/htpasswd ] || die "缺 studio/htpasswd，重跑 ./scripts/init-env.sh --force 生成（注意会作废现有数据）"
+  FILES+=(-f docker-compose.studio.yml)
 fi
 
 step() { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
@@ -151,6 +185,78 @@ for svc in rest storage realtime; do
   [ "$ok" = "1" ] || die " $svc 在 240 秒内未就绪"
 done
 
+if [ "$WITH_SILO" = "true" ]; then
+  step "应用 Storage RLS 迁移"
+  # 逻辑 bucket（documents / assets）与策略必须落库，否则 public bucket
+  # 读不到、private bucket 的 owner_id 判据形同虚设。SQL 本身幂等，
+  # 重复执行只会 drop + create 同名 policy，不会产生重复策略。
+  # 用 stdin 管道而不是 docker cp：Git Bash 的 MSYS 会把 /tmp/xxx
+  # 改写成 Windows 临时路径，导致容器内 psql 找不到文件。
+  docker exec -i supabase-db psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    < sql/storage-silo-rls.sql >/dev/null \
+    || die "RLS 迁移失败，查看上面的 psql 报错"
+
+  # 自检：归属列必须是 text。若官方升级把它改成 uuid，策略会失效，
+  # 这里直接挡住，避免带着假绿继续。
+  OWNER_TYPE=$(docker exec supabase-db psql -U postgres -d postgres -tAc \
+    "select data_type from information_schema.columns where table_schema='storage' and table_name='objects' and column_name='owner_id'" | tr -d '[:space:]')
+  [ "$OWNER_TYPE" = "text" ] || die "storage.objects.owner_id 类型是 ${OWNER_TYPE:-不存在}，期望 text；核对 storage-api 版本"
+  echo "  owner_id 列类型 text，RLS 判据可用"
+
+  step "等待 Silo 与 CDN 就绪"
+  for svc in silo cdn; do
+    printf '  %-10s' "$svc"
+    ok=0
+    for _ in $(seq 1 90); do
+      cid=$(docker compose "${FILES[@]}" ps -q "$svc" 2>/dev/null | head -1)
+      if [ -z "$cid" ]; then printf '.'; sleep 2; continue; fi
+      st=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || echo none)
+      case "$st" in
+        healthy|running) echo " $st"; ok=1; break ;;
+        *) printf '.' ;;
+      esac
+      sleep 2
+    done
+    [ "$ok" = "1" ] || die " $svc 在 180 秒内未就绪，查看: docker logs $cid --tail 80"
+  done
+fi
+
+if [ "$WITH_LOGS" = "true" ]; then
+  step "等待日志服务就绪"
+  for svc in analytics vector; do
+    printf '  %-10s' "$svc"
+    ok=0
+    for _ in $(seq 1 120); do
+      cid=$(docker compose "${FILES[@]}" ps -q "$svc" 2>/dev/null | head -1)
+      if [ -z "$cid" ]; then printf '.'; sleep 2; continue; fi
+      st=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || echo none)
+      case "$st" in
+        healthy|running) echo " $st"; ok=1; break ;;
+        *) printf '.' ;;
+      esac
+      sleep 2
+    done
+    [ "$ok" = "1" ] || die " $svc 在 240 秒内未就绪，查看: docker logs $cid --tail 80"
+  done
+fi
+
+if [ "$WITH_STUDIO_PUBLIC" = "true" ]; then
+  step "等待 Studio 独立端口就绪"
+  printf '  %-10s' "studio-pub"
+  ok=0
+  for _ in $(seq 1 90); do
+    cid=$(docker compose "${FILES[@]}" ps -q studio-public 2>/dev/null | head -1)
+    if [ -z "$cid" ]; then printf '.'; sleep 2; continue; fi
+    st=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || echo none)
+    case "$st" in
+      healthy|running) echo " $st"; ok=1; break ;;
+      *) printf '.' ;;
+    esac
+    sleep 2
+  done
+  [ "$ok" = "1" ] || die " studio-public 在 180 秒内未就绪，查看: docker logs $cid --tail 80"
+fi
+
 if [ "$WITH_MCP" = "true" ]; then
   step "7/7 等待 MCP 就绪"
   printf '  %-10s' "mcp"
@@ -184,6 +290,32 @@ cat <<EOF
 
   端到端验证:
     ./scripts/verify.sh ${MODE}
+EOF
+if [ "$WITH_SILO" = "true" ]; then
+  CDN_PORT_OUT=$(env_get CDN_PORT); CDN_PORT_OUT="${CDN_PORT_OUT:-8100}"
+  cat <<EOF
+
+  Storage S3   http://localhost:${CDN_PORT_OUT}   (CDN，只缓存 public bucket)
+  Silo Console http://localhost:19001            (账号见 .env 的 SILO_ROOT_USER)
+  Storage 专项 ./scripts/verify-storage.sh b
+EOF
+fi
+if [ "$WITH_STUDIO_PUBLIC" = "true" ]; then
+  STUDIO_PORT_OUT=$(env_get STUDIO_PORT); STUDIO_PORT_OUT="${STUDIO_PORT_OUT:-3001}"
+  cat <<EOF
+
+  Studio 独立   http://localhost:${STUDIO_PORT_OUT}  (Basic Auth，密码见 .env)
+  Studio 专项   ./scripts/verify-studio.sh
+EOF
+fi
+if [ "$WITH_LOGS" = "true" ]; then
+  cat <<EOF
+
+  Logs Explorer  Studio 左侧 Logs 菜单（Logflare + Vector 已启用）
+  Logs 专项      ./scripts/verify-logs.sh
+EOF
+fi
+cat <<EOF
 
   查看日志:
     docker compose ${FILES[*]} logs -f rest

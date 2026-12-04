@@ -1,0 +1,41 @@
+# Studio 独立对外端口（默认 3001），带 Basic Auth。
+#
+#   ./scripts/start.sh --studio-public
+#   # 或手动叠加：
+#   docker compose -f docker-compose.yml -f docker-compose.studio.yml up -d
+#
+# 与基线 api-gw:8000 的关系：
+#   8000 仍是对外的 API 入口（Studio 也在 / 下，带 Envoy Basic Auth）；
+#   3001 是【只给 Studio】的独立入口，便于单独配 HTTPS 反代 / 域名。
+#   两个端口的 Basic Auth 用同一个 DASHBOARD_USERNAME/PASSWORD，
+#   由 scripts/init-env.sh 生成的 studio/htpasswd 提供。
+#
+# ⚠️ 不要把 STUDIO_PORT 直接暴露到公网而没有 HTTPS。Studio 持有
+#    POSTGRES_USER_READ_WRITE=postgres，等于 Postgres 超级用户控制台。
+#    生产环境应在前面挂 TLS 终止（Caddy / 云负载均衡）。
+
+services:
+  studio-public:
+    container_name: supabase-studio-public
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      studio:
+        condition: service_healthy
+    ports:
+      - "${STUDIO_PORT:-3001}:80"
+    volumes:
+      - ./studio/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./studio/htpasswd:/etc/nginx/htpasswd:ro
+    healthcheck:
+      # / 受 Basic Auth 保护，裸探返回 401。用 --server-response 抓状态码，
+      # 只有确实拿到 401 才算健康 —— 若 nginx 没起来或反代配置错，会是 000/502。
+      # 真正的登录判据在 scripts/verify-studio.sh（负向 + 正向）。
+      test:
+        - CMD-SHELL
+        - >-
+          wget -S -O /dev/null http://127.0.0.1/ 2>&1
+          | grep -q 'HTTP/1.1 401'
+      interval: 5s
+      timeout: 3s
+      retries: 5
