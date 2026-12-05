@@ -7,8 +7,8 @@ namespace SupabaseMcpServer.Tools;
 
 /// <summary>
 /// Supabase Storage 相关 MCP 工具。
-/// 注意：supabase-keycloak 方案 B 下，storage.objects.owner 是 uuid 列，
-/// 因此上传时使用的 Keycloak 用户 sub 必须是 UUID（Keycloak 自建用户默认满足）。
+/// storage-api 将 JWT sub 原样写入 storage.objects.owner_id（text）；
+/// 仅当 sub 是 UUID 时才写入 storage.objects.owner，因此 Keycloak sub 无需是 UUID。
 /// </summary>
 [McpServerToolType]
 public sealed class StorageTools
